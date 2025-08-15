@@ -1,0 +1,944 @@
+
+--------------------------------------------------------------------------------
+-- Services
+local Players           = game:GetService("Players")
+local Workspace         = game:GetService("Workspace")
+local DataStoreService  = game:GetService("DataStoreService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService        = game:GetService("RunService")
+
+-- DataStores
+local killsStore = DataStoreService:GetDataStore("PlayerKills")
+
+--------------------------------------------------------------------------------
+-- Remotes
+--------------------------------------------------------------------------------
+local purchaseEvt = ReplicatedStorage:FindFirstChild("PurchaseItemEvent")
+	or Instance.new("RemoteEvent", ReplicatedStorage)
+purchaseEvt.Name = "PurchaseItemEvent"
+
+local sellEvt = ReplicatedStorage:FindFirstChild("SellItemEvent")
+	or Instance.new("RemoteEvent", ReplicatedStorage)
+sellEvt.Name = "SellItemEvent"
+
+local selectBootEvt = ReplicatedStorage:FindFirstChild("SelectBootType")
+	or Instance.new("RemoteEvent", ReplicatedStorage)
+selectBootEvt.Name = "SelectBootType"
+
+local feedbackEvt = ReplicatedStorage:FindFirstChild("ShopFeedback")
+	or Instance.new("RemoteEvent", ReplicatedStorage)
+feedbackEvt.Name = "ShopFeedback"
+
+local attackEvt = ReplicatedStorage:FindFirstChild("PlayerAttackEvent")
+	or Instance.new("RemoteEvent", ReplicatedStorage)
+attackEvt.Name = "PlayerAttackEvent"
+
+--------------------------------------------------------------------------------
+-- Constants
+--------------------------------------------------------------------------------
+local CYCLE_DURATION        = 30
+local GOLD_PER_CYCLE        = 30000
+local TICK_INTERVAL         = 0.2
+local GOLD_PER_TICK         = GOLD_PER_CYCLE / (CYCLE_DURATION / TICK_INTERVAL)
+
+-- Kill credit (proximity-based)
+local KILL_RADIUS           = 50      -- studs
+local GOLD_PER_KILL         = 500
+
+-- Boots / defenses
+local BOOTS_COST            = 300
+local BOOT_UPGRADE_COST     = 750
+local BASE_BOOTS_SPEED      = 3
+local SWIFT_SPEED           = 3
+local BOOT_DMG_REDUCE       = 0.15
+local BOOT_REGEN_RATE       = 1
+
+-- Items / components
+local BEAD_COST             = 300
+local VEST_COST             = 800
+local GIANT_BELT_COST       = 750
+local DMP_COST              = 1500
+local WARMOG_COST           = 2300
+local RECURVE_COST          = 1000
+local RECURVE_MAX_STACK     = 2
+local KRAKENS_COST          = 2500
+
+-- Kraken on-hit stacking
+local GUIN_BUFF_PER_HIT     = 0.5
+local GUIN_BUFF_MAX         = 5
+local GUIN_BUFF_DURATION    = 5
+
+-- Defensive stats
+local BEAD_REGEN            = 0.10
+local VEST_DR               = 0.10
+local DMP_DR                = 0.20
+local DMP_REGEN             = 0.10
+
+-- Dead Man's Plate movement
+local DMP_RAMP_MAX          = 6       -- max extra WalkSpeed
+local DMP_RAMP_TIME         = 2       -- seconds to reach full ramp while target in range
+local DMP_TARGET_RADIUS     = 50      -- speed only if enemy is within this radius
+local DMP_FOV_DEG           = 80      -- must be roughly "looking at" them
+local NEAREST_SEARCH_RADIUS = 200     -- reserved for other helpers
+
+local SELL_REFUND_RATE      = 0.85
+
+-- Max HP bonuses
+local GIANT_BELT_HP_BONUS   = 10      -- bonus MaxHealth per Giant Belt
+local WARMOGS_HP_BONUS      = 30      -- bonus MaxHealth from Warmog's Armor
+
+-- Warmog's passive configconfig
+local WARMOGS_PASSIVE_PCT   = 0.05    -- 5% MaxHealth per second
+local WARMOGS_OC_DELAY      = 5       -- seconds out of combat required
+local WARMOGS_DMG_ATTR      = "Warmogs_LastDamage"
+
+-- True-damage flagging window for Kraken procs
+local TRUE_DMG_WINDOW       = 0.25
+local TRUE_DMG_FLAG_ATTR    = "IncomingIsTrueDamageUntil" -- attribute on Character
+
+-- Guard flag for server-applied DR writeback
+local DR_GUARD_ATTR         = "ApplyingDRGuard"           -- attribute on Character
+
+-- Character base movement cache attributes
+local BASE_WS_ATTR          = "BaseWalkSpeed"
+local DMP_RAMP_ATTR         = "DMP_CurrentRamp"           -- 0..DMP_RAMP_MAX
+
+--------------------------------------------------------------------------------
+-- Utility Functions
+--------------------------------------------------------------------------------
+local function safeGet(store, key)
+	local ok, res = pcall(function()
+		return store:GetAsync(key)
+	end)
+	if ok then
+		return res
+	end
+	warn("[ShopServer] GetAsync failed:", res)
+	return nil
+end
+
+local function safeSet(store, key, value)
+	local ok, err = pcall(function()
+		store:SetAsync(key, value)
+	end)
+	if not ok then
+		warn("[ShopServer] SetAsync failed:", err)
+	end
+end
+
+local function setGoldFromAccum(player, accum)
+	player:SetAttribute("GoldAccum", accum)
+	local stats = player:FindFirstChild("leaderstats")
+	if stats and stats:FindFirstChild("Gold") then
+		stats.Gold.Value = math.floor(accum)
+	end
+end
+
+local function trySpendGold(player, amount)
+	local accum = player:GetAttribute("GoldAccum") or 0
+	if accum < amount then
+		return false
+	end
+	setGoldFromAccum(player, accum - amount)
+	return true
+end
+
+local function grantGold(player, amount)
+	setGoldFromAccum(player, (player:GetAttribute("GoldAccum") or 0) + amount)
+end
+
+local function setKills(player, kills)
+	player:SetAttribute("Kills", kills)
+	local stats = player:FindFirstChild("leaderstats")
+	if stats and stats:FindFirstChild("Kills") then
+		stats.Kills.Value = kills
+	end
+end
+
+--------------------------------------------------------------------------------
+-- Canonicalization & Slot Helpers
+--------------------------------------------------------------------------------
+local CANONICAL = {
+	["kraken slayer"] = "Kraken Slayer",
+}
+
+local function normalizeName(s)
+	local base = tostring(s or "")
+		:gsub("%s*%-%s*%d+%s*Gold$", "")
+	return CANONICAL[base:lower()] or base
+end
+
+local function getItemSlots(player)
+	return player:GetAttribute("ItemSlot1") or "", player:GetAttribute("ItemSlot2") or ""
+end
+
+local function setItemSlot(player, index, value)
+	local attr = (index == 1) and "ItemSlot1" or "ItemSlot2"
+	player:SetAttribute(attr, value or "")
+end
+
+local function firstEmptySlotIndex(player)
+	local s1, s2 = getItemSlots(player)
+	if s1 == "" then return 1 end
+	if s2 == "" then return 2 end
+	return nil
+end
+
+local function isSlotsFull(player)
+	return firstEmptySlotIndex(player) == nil
+end
+
+local function assignFullItemSlot(player, itemName)
+	local s1, s2 = getItemSlots(player)
+	if s1 == itemName or s2 == itemName then
+		return
+	end
+	local idx = firstEmptySlotIndex(player)
+	if idx then
+		setItemSlot(player, idx, itemName)
+	end
+end
+
+local function clearSlotForItem(player, itemName)
+	local s1, s2 = getItemSlots(player)
+	if s1 == itemName then
+		setItemSlot(player, 1, "")
+	end
+	if s2 == itemName then
+		setItemSlot(player, 2, "")
+	end
+end
+
+--------------------------------------------------------------------------------
+-- Feedback
+--------------------------------------------------------------------------------
+local function sendResult(player, payload)
+	payload.currentAS = player:GetAttribute("AS_ItemMult") or 1
+	feedbackEvt:FireClient(player, payload)
+end
+
+--------------------------------------------------------------------------------
+-- Derived Stats & Attack Speed
+--------------------------------------------------------------------------------
+local function computeDerived(player)
+	local dr, regen = 0, 0
+	local ownsBead    = player:GetAttribute("Owns_Bead") or false
+	local ownsVest    = player:GetAttribute("Owns_Vest") or false
+	local ownsDMP     = player:GetAttribute("Owns_DMP") or false
+	local ownsWarmogs = player:GetAttribute("Owns_Warmogs") or false
+	local bootType    = player:GetAttribute("BootType") or ""
+
+	-- Damage reduction (Vest OR DMP, DMP takes precedence).
+	if ownsDMP then
+		dr += DMP_DR
+	elseif ownsVest then
+		dr += VEST_DR
+	end
+	if bootType == "Reduction" then
+		dr += BOOT_DMG_REDUCE
+	end
+	dr = math.clamp(dr, 0, 0.9)
+
+	-- Base regen (additively stacks)
+	if ownsDMP then
+		regen += DMP_REGEN
+	end
+	if ownsBead then
+		regen += BEAD_REGEN
+	end
+	if ownsWarmogs then
+		-- Warmog's has its own baseline bead-equivalent regen
+		regen += BEAD_REGEN
+	end
+	if bootType == "Regen" then
+		regen += BOOT_REGEN_RATE
+	end
+
+	return dr, regen, ownsDMP
+end
+
+local function setDerivedAttributes(player)
+	local dr, regen, hasDMP = computeDerived(player)
+	player:SetAttribute("DR_Total", dr)
+	player:SetAttribute("Regen_Total", regen)
+	player:SetAttribute("HasDMP", hasDMP)
+end
+
+local function setAttackSpeed(player)
+	local recurves = player:GetAttribute("Owns_RecurveBow") or 0
+	local mult = 1 + recurves * 0.2
+	if player:GetAttribute("Owns_Krakens") then
+		mult = mult + 0.6
+	end
+	player:SetAttribute("AS_ItemMult", mult)
+end
+
+--------------------------------------------------------------------------------
+-- Max Health Handling
+--------------------------------------------------------------------------------
+local function computeMaxHPBonus(player)
+	local bonus = 0
+	local belts = player:GetAttribute("Owns_GiantBelt") or 0
+	if belts > 0 then
+		bonus += belts * GIANT_BELT_HP_BONUS
+	end
+	if player:GetAttribute("Owns_Warmogs") then
+		bonus += WARMOGS_HP_BONUS
+	end
+	return bonus
+end
+
+local function applyMaxHealthFromItems(player, character)
+	character = character or player.Character
+	if not character then return end
+	local hum = character:FindFirstChild("Humanoid")
+	if not hum then return end
+
+	-- Remember the natural base MaxHealth for this player
+	local base = player:GetAttribute("BaseMaxHP")
+	if not base or base <= 0 then
+		base = hum.MaxHealth
+		player:SetAttribute("BaseMaxHP", base)
+	end
+
+	local newMax = math.max(1, base + computeMaxHPBonus(player))
+	if hum.MaxHealth ~= newMax then
+		hum.MaxHealth = newMax
+		-- Do NOT auto-heal on item equip here (only clamp downwards).
+		hum.Health = math.min(hum.Health, newMax)
+	end
+end
+
+--------------------------------------------------------------------------------
+-- Character Effects
+--------------------------------------------------------------------------------
+local function applyItemEffects(player, character)
+	applyMaxHealthFromItems(player, character)
+end
+
+--------------------------------------------------------------------------------
+-- HELPERS: Damage Reduction + True Damage
+--------------------------------------------------------------------------------
+local function markIncomingTrueDamage(character)
+	if not character then return end
+	character:SetAttribute(TRUE_DMG_FLAG_ATTR, tick() + TRUE_DMG_WINDOW)
+end
+
+local function isIncomingTrueDamage(character)
+	if not character then return false end
+	local untilT = character:GetAttribute(TRUE_DMG_FLAG_ATTR)
+	return type(untilT) == "number" and tick() <= untilT
+end
+
+--------------------------------------------------------------------------------
+-- ENEMY-IN-FRONT CHECK (for DMP speed)
+--------------------------------------------------------------------------------
+local function hasEnemyInFront(fromCharacter, radius, fovCos)
+	if not fromCharacter then return false end
+	local root = fromCharacter:FindFirstChild("HumanoidRootPart")
+	if not root then return false end
+
+	local look = root.CFrame.LookVector
+	local bestDist = radius
+	local found = false
+
+	for _, p in ipairs(Players:GetPlayers()) do
+		local char = p.Character
+		if char and char ~= fromCharacter then
+			local hum = char:FindFirstChild("Humanoid")
+			local r = char:FindFirstChild("HumanoidRootPart")
+			if hum and r and hum.Health > 0 then
+				local offset = r.Position - root.Position
+				local d = offset.Magnitude
+				if d <= bestDist then
+					local dir = offset.Unit
+					if look:Dot(dir) >= fovCos then
+						found = true
+						bestDist = d
+					end
+				end
+			end
+		end
+	end
+
+	return found
+end
+
+--------------------------------------------------------------------------------
+-- Player Join / Leave
+--------------------------------------------------------------------------------
+Players.PlayerAdded:Connect(function(player)
+	-- initialize attributes
+	player:SetAttribute("GoldAccum", 0)
+	player:SetAttribute("Kills", safeGet(killsStore, player.UserId) or 0)
+	player:SetAttribute("AS_ItemMult", 1)
+	player:SetAttribute("HasBoots", false)
+	player:SetAttribute("BootType", "")
+	player:SetAttribute("Owns_Bead", false)
+	player:SetAttribute("Bead_Paid", 0)
+	player:SetAttribute("Owns_Vest", false)
+	player:SetAttribute("Vest_Paid", 0)
+	player:SetAttribute("Owns_DMP", false)
+	player:SetAttribute("DMP_Paid", 0)
+	player:SetAttribute("Owns_GiantBelt", 0)
+	player:SetAttribute("GiantBelt_Paid", 0)
+	player:SetAttribute("Owns_Warmogs", false)
+	player:SetAttribute("Warmogs_Paid", 0)
+	player:SetAttribute("Owns_RecurveBow", 0)
+	player:SetAttribute("RecurveBow_Paid", 0)
+	player:SetAttribute("Owns_Krakens", false)
+	player:SetAttribute("Krakens_Paid", 0)
+	player:SetAttribute("Krakens_BuffCount", 0)
+	player:SetAttribute("Krakens_BuffExpire", 0)
+	player:SetAttribute("ItemSlot1", "")
+	player:SetAttribute("ItemSlot2", "")
+	player:SetAttribute("BaseMaxHP", 0)
+	player:SetAttribute(WARMOGS_DMG_ATTR, tick()) -- start OOC timer at spawn
+
+	-- Leaderstats setup
+	local leaderstats = Instance.new("Folder")
+	leaderstats.Name = "leaderstats"
+	leaderstats.Parent = player
+
+	local goldStat = Instance.new("IntValue")
+	goldStat.Name = "Gold"
+	goldStat.Value = math.floor(player:GetAttribute("GoldAccum") or 0)
+	goldStat.Parent = leaderstats
+
+	local killsStat = Instance.new("IntValue")
+	killsStat.Name = "Kills"
+	killsStat.Value = player:GetAttribute("Kills") or 0
+	killsStat.Parent = leaderstats
+
+	setDerivedAttributes(player)
+	setAttackSpeed(player)
+	setGoldFromAccum(player, 0)
+
+	player.CharacterAdded:Connect(function(char)
+		task.defer(function()
+			local hum = char:FindFirstChild("Humanoid")
+			local root = char:FindFirstChild("HumanoidRootPart")
+			if hum then
+				-- Cache base walk speed for DMP bonus management
+				if not char:GetAttribute(BASE_WS_ATTR) then
+					char:SetAttribute(BASE_WS_ATTR, hum.WalkSpeed)
+				end
+				char:SetAttribute(DMP_RAMP_ATTR, 0)
+
+				-- Track damage to gate Warmog's passive, and APPLY DAMAGE REDUCTION server-side.
+				local last = hum.Health
+				hum.HealthChanged:Connect(function(h)
+					-- DR application guard to prevent recursion
+					if char:GetAttribute(DR_GUARD_ATTR) then
+						last = h
+						return
+					end
+
+					if h < last then
+						-- Any health loss -> treat as incoming damage.
+						player:SetAttribute(WARMOGS_DMG_ATTR, tick())
+
+						-- Skip DR if this hit is flagged as true damage (e.g., Kraken proc).
+						if not isIncomingTrueDamage(char) then
+							local dr = player:GetAttribute("DR_Total") or 0
+							if dr > 0 then
+								local incoming = last - h
+								local reduced = incoming * (1 - dr)
+								local desiredHealth = math.max(0, last - reduced)
+
+								char:SetAttribute(DR_GUARD_ATTR, true)
+								hum.Health = desiredHealth
+								char:SetAttribute(DR_GUARD_ATTR, false)
+
+								last = hum.Health
+								return
+							end
+						end
+					end
+
+					last = h
+				end)
+
+				-- Credit nearby kills when THIS character dies
+				hum.Died:Connect(function()
+					local deadPos = root and root.Position or char:GetPivot().Position
+					for _, other in ipairs(Players:GetPlayers()) do
+						if other ~= player then
+							local och = other.Character
+							local oroot = och and och:FindFirstChild("HumanoidRootPart")
+							local ohum = och and och:FindFirstChild("Humanoid")
+							if oroot and ohum and ohum.Health > 0 then
+								if (oroot.Position - deadPos).Magnitude <= KILL_RADIUS then
+									-- Full kill credit + gold
+									local newKills = (other:GetAttribute("Kills") or 0) + 1
+									setKills(other, newKills)
+									grantGold(other, GOLD_PER_KILL)
+									sendResult(other, { ok=true, action="killCredit", amount=GOLD_PER_KILL })
+								end
+							end
+						end
+					end
+				end)
+
+				player:SetAttribute("BaseMaxHP", hum.MaxHealth)
+				applyItemEffects(player, char)
+				-- On respawn: fully heal to the (possibly increased) MaxHealth
+				hum.Health = hum.MaxHealth
+				-- Reset OOC timer on respawn so passive waits 5s
+				player:SetAttribute(WARMOGS_DMG_ATTR, tick())
+			end
+		end)
+	end)
+end)
+
+Players.PlayerRemoving:Connect(function(player)
+	safeSet(killsStore, player.UserId, player:GetAttribute("Kills") or 0)
+end)
+
+--------------------------------------------------------------------------------
+-- Gold Generation, Regen Loop, and DMP Speed Handling
+--------------------------------------------------------------------------------
+task.spawn(function()
+	local lastUpdate = tick()
+	local fovCos = math.cos(math.rad(DMP_FOV_DEG))
+
+	while true do
+		task.wait(TICK_INTERVAL)
+		local now = tick()
+		local dt = now - lastUpdate
+		lastUpdate = now
+
+		for _, player in ipairs(Players:GetPlayers()) do
+			if player:GetAttribute("GoldAccum") ~= nil then
+				grantGold(player, GOLD_PER_TICK)
+			end
+
+			local char = player.Character
+			local hum = char and char:FindFirstChild("Humanoid")
+
+			if hum and hum.Health > 0 then
+				-- Base regen (per tick, additive)
+				local regen = player:GetAttribute("Regen_Total") or 0
+				if regen > 0 then
+					hum.Health = math.min(hum.MaxHealth, hum.Health + regen)
+				end
+
+				-- Warmog's passive: 5% MaxHealth per second after 5s no damage
+				if player:GetAttribute("Owns_Warmogs") then
+					local lastDmg = player:GetAttribute(WARMOGS_DMG_ATTR) or 0
+					if tick() - lastDmg >= WARMOGS_OC_DELAY then
+						local heal = hum.MaxHealth * WARMOGS_PASSIVE_PCT * TICK_INTERVAL
+						if heal > 0 then
+							hum.Health = math.min(hum.MaxHealth, hum.Health + heal)
+						end
+					end
+				end
+
+				-- Dead Man's Plate movement speed toward enemy you are LOOKING AT within DMP_TARGET_RADIUS
+				if player:GetAttribute("Owns_DMP") then
+					local baseWS = char:GetAttribute(BASE_WS_ATTR) or hum.WalkSpeed
+					local ramp = char:GetAttribute(DMP_RAMP_ATTR) or 0
+					local enemyInCone = hasEnemyInFront(char, DMP_TARGET_RADIUS, fovCos)
+
+					local rate = DMP_RAMP_MAX / math.max(0.01, DMP_RAMP_TIME)
+					if enemyInCone then
+						-- Ramp up while valid target present and within FOV
+						ramp = math.clamp(ramp + rate * dt, 0, DMP_RAMP_MAX)
+					else
+						-- Decay when no valid target
+						ramp = math.clamp(ramp - rate * dt, 0, DMP_RAMP_MAX)
+					end
+
+					char:SetAttribute(DMP_RAMP_ATTR, ramp)
+
+					-- Apply WalkSpeed = base + ramp bonus
+					local desired = baseWS + ramp
+					if math.abs(hum.WalkSpeed - desired) > 0.01 then
+						hum.WalkSpeed = desired
+					end
+				else
+					-- Not owning DMP: ensure WalkSpeed is base value (no leftover boost)
+					if char then
+						local baseWS = char:GetAttribute(BASE_WS_ATTR)
+						if baseWS and math.abs(hum.WalkSpeed - baseWS) > 0.01 then
+							hum.WalkSpeed = baseWS
+						end
+						char:SetAttribute(DMP_RAMP_ATTR, 0)
+					end
+				end
+			end
+		end
+	end
+end)
+
+--------------------------------------------------------------------------------
+-- PURCHASES
+--------------------------------------------------------------------------------
+purchaseEvt.OnServerEvent:Connect(function(player, rawItemName, comps)
+	local itemName = normalizeName(rawItemName)
+
+	----------------------------------------------------------------------------
+	-- Rejuv Bead (component) — BLOCKED if DMP or Warmog's owned (until sold)
+	----------------------------------------------------------------------------
+	if itemName == "Rejuv Bead" then
+		if player:GetAttribute("Owns_Bead") then
+			return sendResult(player, { ok=false, action="purchase", item=itemName, reason="Already owned" })
+		end
+		if player:GetAttribute("Owns_DMP") or player:GetAttribute("Owns_Warmogs") then
+			return sendResult(player, { ok=false, action="purchase", item=itemName, reason="Blocked by full item" })
+		end
+		if not trySpendGold(player, BEAD_COST) then
+			return sendResult(player, { ok=false, action="purchase", item=itemName, reason="Not enough gold" })
+		end
+		player:SetAttribute("Owns_Bead", true)
+		player:SetAttribute("Bead_Paid", BEAD_COST)
+		setDerivedAttributes(player)
+		if player.Character then applyItemEffects(player, player.Character) end
+		return sendResult(player, { ok=true, action="purchase", item=itemName, amount=BEAD_COST })
+	end
+
+	----------------------------------------------------------------------------
+	-- Chain Vest (component)
+	----------------------------------------------------------------------------
+	if itemName == "Chain Vest" then
+		if player:GetAttribute("Owns_Vest") or player:GetAttribute("Owns_DMP") then
+			return sendResult(player, { ok=false, action="purchase", item=itemName, reason="Already owned or fused" })
+		end
+		if not trySpendGold(player, VEST_COST) then
+			return sendResult(player, { ok=false, action="purchase", item=itemName, reason="Not enough gold" })
+		end
+		player:SetAttribute("Owns_Vest", true)
+		player:SetAttribute("Vest_Paid", VEST_COST)
+		setDerivedAttributes(player)
+		if player.Character then applyItemEffects(player, player.Character) end
+		return sendResult(player, { ok=true, action="purchase", item=itemName, amount=VEST_COST })
+	end
+
+	----------------------------------------------------------------------------
+	-- Giant Belt (component; up to 2; blocked if Warmog's owned)
+	----------------------------------------------------------------------------
+	if itemName == "Giant Belt" then
+		if player:GetAttribute("Owns_GiantBelt") >= 2 or player:GetAttribute("Owns_Warmogs") then
+			return sendResult(player, { ok=false, action="purchase", item=itemName, reason="Cannot own more or fused" })
+		end
+		if not trySpendGold(player, GIANT_BELT_COST) then
+			return sendResult(player, { ok=false, action="purchase", item=itemName, reason="Not enough gold" })
+		end
+		local count = player:GetAttribute("Owns_GiantBelt") or 0
+		player:SetAttribute("Owns_GiantBelt", count + 1)
+		player:SetAttribute("GiantBelt_Paid", (player:GetAttribute("GiantBelt_Paid") or 0) + GIANT_BELT_COST)
+		setDerivedAttributes(player)
+		if player.Character then
+			applyItemEffects(player, player.Character)
+		end
+		return sendResult(player, { ok=true, action="purchase", item=itemName, amount=GIANT_BELT_COST })
+	end
+
+	----------------------------------------------------------------------------
+	-- Dead Man's Plate (FULL item) - real DR + speed handled in loops
+	-- Charge discounted gold (consume components) but record FULL base cost
+	----------------------------------------------------------------------------
+	if itemName == "Dead Man's Plate" then
+		if player:GetAttribute("Owns_DMP") then
+			return sendResult(player, { ok=false, action="purchase", item=itemName, reason="Already owned" })
+		end
+		if isSlotsFull(player) then
+			return sendResult(player, { ok=false, action="purchase", item=itemName, reason="MAX ITEMS" })
+		end
+
+		local ownsBead = player:GetAttribute("Owns_Bead")
+		local ownsVest = player:GetAttribute("Owns_Vest")
+		local costToCharge = DMP_COST
+		if ownsBead then costToCharge -= BEAD_COST end
+		if ownsVest then costToCharge -= VEST_COST end
+		costToCharge = math.max(0, costToCharge)
+
+		if not trySpendGold(player, costToCharge) then
+			return sendResult(player, { ok=false, action="purchase", item=itemName, reason="Not enough gold" })
+		end
+
+		-- consume components
+		if ownsBead then player:SetAttribute("Owns_Bead", false)  player:SetAttribute("Bead_Paid", 0) end
+		if ownsVest then player:SetAttribute("Owns_Vest", false)  player:SetAttribute("Vest_Paid", 0) end
+
+		player:SetAttribute("Owns_DMP", true)
+		player:SetAttribute("DMP_Paid", DMP_COST) -- record full for refund
+		assignFullItemSlot(player, "Dead Man's Plate")
+
+		setDerivedAttributes(player)
+		if player.Character then applyItemEffects(player, player.Character) end
+
+		return sendResult(player, {
+			ok=true, action="purchase", item=itemName, amount=costToCharge, comps={"Rejuv Bead","Chain Vest"}
+		})
+	end
+
+	----------------------------------------------------------------------------
+	-- Warmog's Armor (FULL item) — consumes up to 2 Giant Belts and Bead
+	-- Charge discounted gold, record FULL base cost
+	----------------------------------------------------------------------------
+	if itemName == "Warmog's Armor" then
+		if player:GetAttribute("Owns_Warmogs") then
+			return sendResult(player, { ok=false, action="purchase", item=itemName, reason="Already owned" })
+		end
+		if isSlotsFull(player) then
+			return sendResult(player, { ok=false, action="purchase", item=itemName, reason="MAX ITEMS" })
+		end
+
+		local hasBead    = player:GetAttribute("Owns_Bead") or false
+		local beltCount  = player:GetAttribute("Owns_GiantBelt") or 0
+		local useBelts   = math.min(beltCount, 2)
+		local costToCharge = WARMOG_COST
+
+		if hasBead then costToCharge -= BEAD_COST end
+		if useBelts > 0 then costToCharge -= (useBelts * GIANT_BELT_COST) end
+		costToCharge = math.max(0, costToCharge)
+
+		if not trySpendGold(player, costToCharge) then
+			return sendResult(player, { ok=false, action="purchase", item=itemName, reason="Not enough gold" })
+		end
+
+		-- consume components actually used
+		local compsUsed = {}
+		if hasBead then
+			player:SetAttribute("Owns_Bead", false)
+			player:SetAttribute("Bead_Paid", 0)
+			table.insert(compsUsed, "Rejuv Bead")
+		end
+		if useBelts > 0 then
+			player:SetAttribute("Owns_GiantBelt", beltCount - useBelts)
+			local gbPaid = (player:GetAttribute("GiantBelt_Paid") or 0) - (useBelts * GIANT_BELT_COST)
+			player:SetAttribute("GiantBelt_Paid", math.max(0, gbPaid))
+			for i = 1, useBelts do table.insert(compsUsed, "Giant Belt") end
+		end
+
+		player:SetAttribute("Owns_Warmogs", true)
+		player:SetAttribute("Warmogs_Paid", WARMOG_COST) -- record full for refund
+		assignFullItemSlot(player, "Warmog's Armor")
+
+		setDerivedAttributes(player)
+		if player.Character then applyItemEffects(player, player.Character) end
+
+		return sendResult(player, {
+			ok=true, action="purchase", item=itemName, amount=costToCharge, comps=compsUsed
+		})
+	end
+
+	----------------------------------------------------------------------------
+	-- Recurve Bow (component, stack up to 2)
+	----------------------------------------------------------------------------
+	if itemName == "Recurve Bow" then
+		local current = player:GetAttribute("Owns_RecurveBow") or 0
+		if current >= RECURVE_MAX_STACK then
+			return sendResult(player, { ok=false, action="purchase", item=itemName, reason="Max 2 owned" })
+		end
+		if not trySpendGold(player, RECURVE_COST) then
+			return sendResult(player, { ok=false, action="purchase", item=itemName, reason="Not enough gold" })
+		end
+		player:SetAttribute("Owns_RecurveBow", current + 1)
+		player:SetAttribute("RecurveBow_Paid", (player:GetAttribute("RecurveBow_Paid") or 0) + RECURVE_COST)
+		setAttackSpeed(player)
+		return sendResult(player, { ok=true, action="purchase", item=itemName, amount=RECURVE_COST })
+	end
+
+	----------------------------------------------------------------------------
+	-- Kraken Slayer (FULL item) — consumes up to 2 bows & discounts charge
+	-- Record FULL base cost for sell
+	----------------------------------------------------------------------------
+	if itemName == "Kraken Slayer" then
+		if player:GetAttribute("Owns_Krakens") then
+			return sendResult(player, { ok=false, action="purchase", item=itemName, reason="Already owned" })
+		end
+		if isSlotsFull(player) then
+			return sendResult(player, { ok=false, action="purchase", item=itemName, reason="MAX ITEMS" })
+		end
+
+		local bowCount = player:GetAttribute("Owns_RecurveBow") or 0
+		local useBows  = math.min(bowCount, 2)
+		local costToCharge = KRAKENS_COST - (useBows * RECURVE_COST)
+		costToCharge = math.max(0, costToCharge)
+
+		if not trySpendGold(player, costToCharge) then
+			return sendResult(player, { ok=false, action="purchase", item=itemName, reason="Not enough gold" })
+		end
+
+		-- consume the bows used for the discount
+		if useBows > 0 then
+			player:SetAttribute("Owns_RecurveBow", bowCount - useBows)
+			local paid = (player:GetAttribute("RecurveBow_Paid") or 0) - (useBows * RECURVE_COST)
+			player:SetAttribute("RecurveBow_Paid", math.max(0, paid))
+			setAttackSpeed(player)
+		end
+
+		player:SetAttribute("Owns_Krakens", true)
+		player:SetAttribute("Krakens_Paid", KRAKENS_COST) -- record full for refund
+		player:SetAttribute("Krakens_BuffCount", 0)
+		player:SetAttribute("Krakens_BuffExpire", 0)
+		assignFullItemSlot(player, "Kraken Slayer")
+		setAttackSpeed(player)
+
+		return sendResult(player, { ok=true, action="purchase", item=itemName, amount=costToCharge })
+	end
+
+	-- Unknown request over purchaseEvt
+	sendResult(player, { ok=false, action="purchase", item=rawItemName, reason="Unknown item" })
+end)
+
+--------------------------------------------------------------------------------
+-- SELLING (components + full items support)
+--------------------------------------------------------------------------------
+sellEvt.OnServerEvent:Connect(function(player, rawItemName)
+	local itemName = normalizeName(rawItemName)
+
+	-- Helper to compute a clamped refund from a "paid" tracker
+	local function refundPaid(paidAmount)
+		local r = math.floor((paidAmount or 0) * SELL_REFUND_RATE)
+		return r > 0 and r or 0
+	end
+
+	-- Rejuv Bead
+	if itemName == "Rejuv Bead" then
+		if not player:GetAttribute("Owns_Bead") then
+			return sendResult(player, { ok=false, action="sell", item=itemName, reason="Not owned" })
+		end
+		local refund = refundPaid(player:GetAttribute("Bead_Paid") or BEAD_COST)
+		player:SetAttribute("Owns_Bead", false)
+		player:SetAttribute("Bead_Paid", 0)
+		setDerivedAttributes(player)
+		grantGold(player, refund)
+		return sendResult(player, { ok=true, action="sell", item=itemName, amount=refund })
+	end
+
+	-- Chain Vest
+	if itemName == "Chain Vest" then
+		if not player:GetAttribute("Owns_Vest") then
+			return sendResult(player, { ok=false, action="sell", item=itemName, reason="Not owned" })
+		end
+		local refund = refundPaid(player:GetAttribute("Vest_Paid") or VEST_COST)
+		player:SetAttribute("Owns_Vest", false)
+		player:SetAttribute("Vest_Paid", 0)
+		setDerivedAttributes(player)
+		grantGold(player, refund)
+		return sendResult(player, { ok=true, action="sell", item=itemName, amount=refund })
+	end
+
+	-- Giant Belt (sell one belt at a time)
+	if itemName == "Giant Belt" then
+		local count = player:GetAttribute("Owns_GiantBelt") or 0
+		if count <= 0 then
+			return sendResult(player, { ok=false, action="sell", item=itemName, reason="Not owned" })
+		end
+		local refund = math.floor(GIANT_BELT_COST * SELL_REFUND_RATE)
+		player:SetAttribute("Owns_GiantBelt", count - 1)
+		local gbPaid = (player:GetAttribute("GiantBelt_Paid") or 0) - GIANT_BELT_COST
+		player:SetAttribute("GiantBelt_Paid", math.max(0, gbPaid))
+		setDerivedAttributes(player)
+		grantGold(player, refund)
+		if player.Character then applyItemEffects(player, player.Character) end
+		return sendResult(player, { ok=true, action="sell", item=itemName, amount=refund })
+	end
+
+	-- Recurve Bow (sell one stack at a time)
+	if itemName == "Recurve Bow" then
+		local count = player:GetAttribute("Owns_RecurveBow") or 0
+		if count <= 0 then
+			return sendResult(player, { ok=false, action="sell", item=itemName, reason="Not owned" })
+		end
+		local refund = math.floor(RECURVE_COST * SELL_REFUND_RATE)
+		player:SetAttribute("Owns_RecurveBow", count - 1)
+		local paid = (player:GetAttribute("RecurveBow_Paid") or 0) - RECURVE_COST
+		player:SetAttribute("RecurveBow_Paid", math.max(0, paid))
+		setAttackSpeed(player)
+		grantGold(player, refund)
+		return sendResult(player, { ok=true, action="sell", item=itemName, amount=refund })
+	end
+
+	-- Dead Man's Plate (FULL item) - refund based on FULL base cost
+	if itemName == "Dead Man's Plate" then
+		if not player:GetAttribute("Owns_DMP") then
+			return sendResult(player, { ok=false, action="sell", item=itemName, reason="Not owned" })
+		end
+		local refund = refundPaid(DMP_COST)
+		player:SetAttribute("Owns_DMP", false)
+		player:SetAttribute("DMP_Paid", 0)
+		clearSlotForItem(player, "Dead Man's Plate")
+		setDerivedAttributes(player)
+		grantGold(player, refund)
+		return sendResult(player, { ok=true, action="sell", item=itemName, amount=refund })
+	end
+
+	-- Warmog's Armor (FULL item) - refund based on FULL base cost
+	if itemName == "Warmog's Armor" then
+		if not player:GetAttribute("Owns_Warmogs") then
+			return sendResult(player, { ok=false, action="sell", item=itemName, reason="Not owned" })
+		end
+		local refund = refundPaid(WARMOG_COST)
+		player:SetAttribute("Owns_Warmogs", false)
+		player:SetAttribute("Warmogs_Paid", 0)
+		clearSlotForItem(player, "Warmog's Armor")
+		setDerivedAttributes(player)
+		grantGold(player, refund)
+		if player.Character then applyItemEffects(player, player.Character) end
+		return sendResult(player, { ok=true, action="sell", item=itemName, amount=refund })
+	end
+
+	-- Kraken Slayer (FULL item) - refund based on FULL base cost
+	if itemName == "Kraken Slayer" then
+		if not player:GetAttribute("Owns_Krakens") then
+			return sendResult(player, { ok=false, action="sell", item=itemName, reason="Not owned" })
+		end
+		local refund = refundPaid(KRAKENS_COST)
+		player:SetAttribute("Owns_Krakens", false)
+		player:SetAttribute("Krakens_Paid", 0)
+		player:SetAttribute("Krakens_BuffCount", 0)
+		player:SetAttribute("Krakens_BuffExpire", 0)
+		clearSlotForItem(player, "Kraken Slayer")
+		setAttackSpeed(player)
+		grantGold(player, refund)
+		return sendResult(player, { ok=true, action="sell", item=itemName, amount=refund })
+	end
+
+	-- Fallback
+	return sendResult(player, { ok=false, action="sell", item=rawItemName, reason="Cannot sell this item" })
+end)
+
+--------------------------------------------------------------------------------
+-- Kraken Slayer On-Hit Buff Handler (true damage support)
+--------------------------------------------------------------------------------
+local buffCleanup = {}
+attackEvt.OnServerEvent:Connect(function(player, targetHumanoid, didKrakenProc)
+	-- Kraken AS buff tracking
+	if player:GetAttribute("Owns_Krakens") then
+		local buff = player:GetAttribute("Krakens_BuffCount") or 0
+		if buff < GUIN_BUFF_MAX then
+			buff = buff + 1
+			player:SetAttribute("Krakens_BuffCount", buff)
+		end
+		player:SetAttribute("Krakens_BuffExpire", tick() + GUIN_BUFF_DURATION)
+		setAttackSpeed(player)
+
+		if not buffCleanup[player.UserId] then
+			buffCleanup[player.UserId] = true
+			task.spawn(function()
+				while true do
+					task.wait(1)
+					local expire = player:GetAttribute("Krakens_BuffExpire") or 0
+					if tick() > expire then
+						player:SetAttribute("Krakens_BuffCount", 0)
+						setAttackSpeed(player)
+						buffCleanup[player.UserId] = nil
+						break
+					end
+				end
+			end)
+		end
+	end
+
+	-- True damage proc (optional args for backward compatibility)
+	if didKrakenProc == true and typeof(targetHumanoid) == "Instance" and targetHumanoid:IsA("Humanoid") then
+		local char = targetHumanoid.Parent
+		if char then
+			markIncomingTrueDamage(char)
+		end
+	end
+end)
