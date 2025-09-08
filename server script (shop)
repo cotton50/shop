@@ -265,12 +265,20 @@ local function setDerivedAttributes(player)
 end
 
 local function setAttackSpeed(player)
-	local recurves = player:GetAttribute("Owns_RecurveBow") or 0
-	local mult = 1 + recurves * 0.2
-	if player:GetAttribute("Owns_Krakens") then
-		mult = mult + 0.6
-	end
-	player:SetAttribute("AS_ItemMult", mult)
+        local recurves = player:GetAttribute("Owns_RecurveBow") or 0
+        local mult = 1 + recurves * 0.2
+
+        if player:GetAttribute("Owns_Krakens") then
+                mult = mult + 0.6
+
+                -- Apply stacking AS buff from Kraken procs
+                local buff = player:GetAttribute("Krakens_BuffCount") or 0
+                if buff > 0 then
+                        mult = mult + buff * GUIN_BUFF_PER_HIT
+                end
+        end
+
+        player:SetAttribute("AS_ItemMult", mult)
 end
 
 --------------------------------------------------------------------------------
